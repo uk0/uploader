@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>断点续传大文件上传（单二进制）</title>
+    <style>
+        :root{ --bg:#0f1320; --card:#141a2a; --text:#e9edf4; --muted:#9aa3b2; --accent:#10a37f; }
+        *{ box-sizing:border-box; }
+        body{ margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,Noto Sans,sans-serif; background:var(--bg); color:var(--text); }
+        .wrap{ max-width:920px; margin:28px auto; padding:0 16px; }
+        .card{ background:var(--card); border:1px solid rgba(255,255,255,.06); border-radius:16px; padding:18px; box-shadow:0 14px 30px rgba(0,0,0,.35); }
+        h1{ font-size:20px; margin:0 0 12px; }
+        label{ color:var(--muted); font-size:13px; }
+        input[type="file"]{ margin-top:6px; }
+        .row{ display:flex; gap:14px; flex-wrap:wrap; margin-top:12px; }
+        .field{ flex:1 1 180px; }
+        input,button,select{ padding:10px 12px; border-radius:10px; border:1px solid rgba(255,255,255,.08); background:#0e1422; color:var(--text); width:100%; }
+        button{ background:var(--accent); border:none; cursor:pointer; font-weight:600; }
+        button.secondary{ background:#20283a; }
+        button:disabled{ opacity:.55; cursor:not-allowed; }
+        .progress{ height:10px; border-radius:999px; background:rgba(255,255,255,.08); overflow:hidden; margin-top:12px; }
+        .bar{ height:100%; background:var(--accent); width:0%; transition:width .2s ease; }
+        .mono{ font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; color:#cfd6e6; white-space:pre-wrap; word-break:break-all; margin-top:8px; }
+        .hint{ color:var(--muted); font-size:12px; margin-top:6px; }
+        .row .field.checkbox{ display:flex; align-items:center; gap:8px; flex:0 0 auto; width:auto; }
+    </style>
+</head>
+<body>
+<div class="wrap">
+    <div class="card">
+        <h1>断点续传上传（单二进制）</h1>
+
+        <div class="row">
+            <div class="field" style="flex:2 1 360px">
+                <label>选择文件</label>
+                <input id="file" type="file" />
+            </div>
+            <div class="field">
+                <label>分片大小（MiB）</label>
+                <input id="chunk" type="number" min="4" max="128" step="1" value="16" />
+            </div>
+            <div class="field">
+                <label>并发数</label>
+                <input id="cc" type="number" min="1" max="12" step="1" value="4" />
+            </div>
+            <div class="field">
+                <label>Token（可选）</label>
+                <input id="token" type="text" placeholder="X-Auth-Token" />
+            </div>
+            <div class="field checkbox">
+                <input id="verify" type="checkbox" />
+                <label for="verify">分片 SHA-256 校验</label>
+            </div>
+        </div>
+
+        <div class="row" style="margin-top:16px">
+            <button id="start">开始/继续</button>
+            <button id="pause" class="secondary">暂停</button>
+            <button id="reset" class="secondary">重置会话</button>
+        </div>
+
+        <div class="progress"><div class="bar" id="bar"></div></div>
+        <div class="mono" id="log"></div>
+        <div class="hint">刷新页面也能继续：使用 <code>文件名+大小+mtime</code> 生成稳定 file_id，从服务器查询缺失分片，仅补传。</div>
+        <div class="hint" id="envHint"></div>
+    </div>
+</div>
+
+<script>
+    // ================== 能力检测 & 工具 ==================
+    const SUBTLE_OK = !!(window.isSecureContext && window.crypto && window.crypto.subtle && typeof window.crypto.subtle.digest === 'function');
+
+    function hash64Hex(str){
+        let h1 = 0xdeadbeef ^ str.length;
+        let h2 = 0x41c6ce57 ^ str.length;
+        for (let i=0;i<str.length;i++){
+            const ch = str.charCodeAt(i);
+            h1 = Math.imul(h1 ^ ch, 2654435761);
+            h2 = Math.imul(h2 ^ ch, 1597334677);
+        }
+        h1 = (h1 ^ (h1>>>16)) >>> 0;
+        h2 = (h2 ^ (h2>>>16)) >>> 0;
+        return (('00000000'+h1.toString(16)).slice(-8) + ('00000000'+h2.toString(16)).slice(-8));
+    }
+
+    const el = (id)=>document.getElementById(id);
+    const origin = location.origin; // 与服务端同源
+    let controller = null;
+    let paused = false;
+
+    function logLine(...a){
+        const s = a.join(' ');
+        console.log(s);
+        el('log').textContent = s;
+    }
+    function appendLog(...a){
+        const s = a.join(' ');
+        console.log(s);
+        el('log').textContent += (el('log').textContent ? '\n' : '') + s;
+    }
+    function toHex(buf){
+        const v = new Uint8Array(buf);
+        const hex = new Array(v.length);
+        for (let i=0;i<v.length;i++) hex[i] = v[i].toString(16).padStart(2,'0');
+        return hex.join('');
+    }
+    function encodeUTF8(s){
+        if (window.TextEncoder) return new TextEncoder().encode(s);
+        // 极简 fallback
+        const out = [];
+        for (let i=0;i<s.length;i++){
+            let c = s.charCodeAt(i);
+            if (c<128) out.push(c);
+            else if (c<2048){ out.push(192|c>>6, 128|c&63); }
+            else if ((c&0xFC00)===0xD800 && i+1<s.length && (s.charCodeAt(i+1)&0xFC00)===0xDC00){
+                c = 0x10000 + ((c&0x3FF)<<10) + (s.charCodeAt(++i)&0x3FF);
+                out.push(240|c>>18, 128|(c>>12)&63, 128|(c>>6)&63, 128|c&63);
+            }else{
+                out.push(224|c>>12, 128|(c>>6)&63, 128|c&63);
+            }
+        }
+        return new Uint8Array(out);
+    }
+    async function sha256Text(s){
+        if (!SUBTLE_OK) throw new Error('WebCrypto unavailable');
+        const enc = encodeUTF8(s);
+        const dig = await crypto.subtle.digest('SHA-256', enc);
+        return toHex(dig);
+    }
+    async function sha256Blob(blob){
+        if (!SUBTLE_OK) throw new Error('WebCrypto unavailable');
+        const buf = await blob.arrayBuffer();
+        const dig = await crypto.subtle.digest('SHA-256', buf);
+        return toHex(dig);
+    }
+    function fileKey(file){ return `${file.name}|${file.size}|${file.lastModified}`; }
+    function saveSession(key, fid){ localStorage.setItem("sess:"+key, fid); }
+    function loadSession(key){ return localStorage.getItem("sess:"+key) || ""; }
+    function clearSession(key){ localStorage.removeItem("sess:"+key); }
+    function hdr(token){ return token ? {'X-Auth-Token':token} : {}; }
+    function hdrJson(token){ const h={'Content-Type':'application/json'}; if(token) h['X-Auth-Token']=token; return h; }
+    function sleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
+    function sanitizeFilename(name){ return name.replace(/[^\w.\-]/g,'_').slice(0,255); }
+    function fmtBytes(b){ const u=['B','KB','MB','GB','TB']; let i=0; let x=b; while(x>=1024 && i<u.length-1){ x/=1024;i++; } return x.toFixed(2)+' '+u[i]; }
+
+    window.addEventListener('DOMContentLoaded', () => {
+        if (!SUBTLE_OK) {
+            const vb = el('verify');
+            if (vb) {
+                vb.checked = false; vb.disabled = true;
+                const lbl = vb.parentElement?.querySelector('label');
+                if (lbl) lbl.textContent += '（已禁用：当前环境不支持 WebCrypto/非安全上下文）';
+            }
+            el('envHint').textContent = '提示：使用 HTTPS 或 localhost/127.0.0.1 访问可启用浏览器原生哈希与分片校验。';
+        }
+    });
+
+    // ================== 上传主流程 ==================
+    async function startUpload(){
+        const f = el('file').files[0];
+        if (!f){ alert("请选择文件"); return; }
+
+        const chunkMiB = Math.max(4, Math.min(128, parseInt(el('chunk').value||'16',10)));
+        const concurrency = Math.max(1, Math.min(12, parseInt(el('cc').value||'4',10)));
+        const token = el('token').value.trim();
+        const verify = el('verify').checked && SUBTLE_OK;
+
+        const key = fileKey(f);
+        // 稳定 file_id：优先 SHA-256，降级用非加密 64-bit 哈希（修复 crypto.subtle.digest 报错）
+        const fid = SUBTLE_OK ? (await sha256Text(key)).slice(0,16) : hash64Hex(key);
+
+        const meta = {
+            file_id: fid,
+            filename: sanitizeFilename(f.name),
+            size: f.size,
+            chunk_size: chunkMiB*1024*1024,
+            sha256: "" // 整包校验可按需开启：会很慢（不建议在浏览器算 20G）
+        };
+
+        logLine(`会话：${f.name} (${fmtBytes(f.size)})  分片=${chunkMiB}MiB 并发=${concurrency}`);
+
+        // 1) init
+        const initRes = await fetch(origin+"/upload/init", {
+            method: "POST",
+            headers: hdrJson(token),
+            body: JSON.stringify(meta),
+        });
+        if (!initRes.ok){ throw new Error("init failed: "+await initRes.text()); }
+        const m = await initRes.json();
+        saveSession(key, m.file_id);
+
+        // 2) status
+        const stRes = await fetch(origin+`/upload/status?file_id=${encodeURIComponent(m.file_id)}`, { headers: hdr(token) });
+        if (!stRes.ok){ throw new Error("status failed: "+await stRes.text()); }
+        const st = await stRes.json();
+
+        const totalChunks = st.meta.total_chunks;
+        const chunkSize = st.meta.chunk_size;
+        let missing = st.missing;
+
+        if (missing.length===0){
+            appendLog("所有分片已存在，准备合并…");
+            await complete(m.file_id, token);
+            return;
+        }
+
+        appendLog(`开始上传：缺失分片 ${missing.length}/${totalChunks}`);
+        paused = false;
+        controller = new AbortController();
+
+        // 进度
+        let uploaded = st.received_chunks.length;
+        let uploadedBytes = BigInt(uploaded) * BigInt(chunkSize);
+        const t0 = performance.now();
+
+        const updateProgress = ()=>{
+            const percent = Math.min(100, (uploaded/totalChunks*100));
+            el('bar').style.width = percent.toFixed(2)+"%";
+            const dt = Math.max(0.001, (performance.now()-t0)/1000);
+            const mb = Number(uploadedBytes) / (1024*1024);
+            const speed = mb / dt;
+            el('log').textContent = `进度 ${uploaded}/${totalChunks} (${percent.toFixed(2)}%)  已传 ${mb.toFixed(2)} MiB  速度 ${speed.toFixed(2)} MiB/s`;
+        };
+        updateProgress();
+
+        // 工作者池
+        const q = [...missing];
+        const workers = [];
+        for (let w=0; w<concurrency; w++){
+            workers.push((async ()=>{
+                while(q.length>0 && !paused){
+                    const idx = q.shift();
+                    const start = idx*chunkSize;
+                    const end = Math.min(f.size, start+chunkSize);
+                    const blob = f.slice(start, end);
+
+                    let headers = hdr(token);
+                    headers['Content-Type'] = 'application/octet-stream';
+                    if (verify){
+                        try { headers['X-Chunk-Sha256'] = await sha256Blob(blob); }
+                        catch (e) { /* 降级：继续无校验上传 */ }
+                    }
+
+                    // 重试 + 退避
+                    let ok = false;
+                    for (let t=1; t<=5; t++){
+                        try{
+                            const res = await fetch(origin+`/upload/chunk?file_id=${encodeURIComponent(m.file_id)}&index=${idx}`, {
+                                method:"PUT", headers, body:blob, signal:controller.signal
+                            });
+                            if (res.ok){ ok=true; break; }
+                            const msg = await res.text();
+                            if (res.status>=400 && res.status<500 && res.status!==429) throw new Error(msg);
+                            await sleep(300*t);
+                        }catch(e){
+                            if (e.name === 'AbortError') return; // 暂停时退出
+                            if (t===5) throw e;
+                            await sleep(300*t);
+                        }
+                    }
+                    if (!ok) throw new Error("upload failed at chunk "+idx);
+
+                    uploaded++;
+                    uploadedBytes += BigInt(end-start);
+                    updateProgress();
+                }
+            })());
+        }
+
+        // 等待全部 worker
+        await Promise.all(workers);
+        if (paused){ appendLog("已暂停"); return; }
+
+        // 3) complete
+        appendLog("上传完成，合并中…");
+        await complete(m.file_id, token);
+    }
+
+    async function complete(fileID, token){
+        const res = await fetch(origin+`/upload/complete?file_id=${encodeURIComponent(fileID)}`, {
+            method:"POST", headers: hdr(token)
+        });
+        if (!res.ok){ throw new Error("complete failed: "+await res.text()); }
+        const info = await res.json();
+        el('bar').style.width = "100%";
+        appendLog("合并完成：", JSON.stringify(info));
+    }
+
+    function pause(){
+        if (!controller) return;
+        paused = true;
+        try{ controller.abort(); }catch{}
+    }
+
+    function reset(){
+        const f = el('file').files[0];
+        if (!f) return;
+        const key = fileKey(f);
+        const fid = loadSession(key);
+        if (fid){
+            if (confirm("仅清理浏览器会话记录（服务器端已有的分片不删除）。确定？")){
+                clearSession(key);
+                logLine("会话已清理。");
+            }
+        }
+        el('bar').style.width = "0%";
+        el('log').textContent = "";
+    }
+
+    // 绑定事件
+    el('start').onclick = ()=>startUpload().catch(e=>{ console.error(e); alert(e.message||e); });
+    el('pause').onclick = ()=>pause();
+    el('reset').onclick = ()=>reset();
+</script>
+</body>
+</html>
